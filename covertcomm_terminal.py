@@ -1,237 +1,371 @@
-import os
-import sys
-import time
-import json
-import random
-import datetime
-from colorama import init, Fore, Style
+#!/usr/bin/env python3
+"""
+CovertComm - Secure Prototype (with corner clock)
+- CODE_WORD = '789456'
+- Masked password input shows '*' while typing
+- Colorful terminal UI (colorama)
+- Staged send flow: token -> local ACK -> handshake -> local cover story -> payload
+- Static real-time clock shown in top-right corner on each screen
+- Keeps secure branches if 'cryptography' is installed; otherwise simulated fallback
+"""
 
-# Initialize colorama for cross-platform ANSI color support
-init(autoreset=True)
+import os, sys, time, json, uuid, datetime, random, shutil
+from pathlib import Path
 
-# --- Configuration ---
-CODE_WORD = "171978"
+# Cross-platform keypress reading
+IS_WIN = os.name == 'nt'
+if IS_WIN:
+    import msvcrt
+else:
+    import tty, termios
+
+# Optional crypto (not required for the staged demo)
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    CRYPTO_AVAILABLE = True
+except Exception:
+    CRYPTO_AVAILABLE = False
+
+# Color support
+try:
+    from colorama import init, Fore, Style
+    init(autoreset=True)
+except Exception:
+    class Fore:
+        RED = GREEN = YELLOW = BLUE = CYAN = WHITE = ''
+    class Style:
+        RESET_ALL = ''
+
+# Config
+CODE_WORD = "789456"
 MAX_ATTEMPTS = 3
 STORY_FILE = "stories.txt"
 PAYLOAD_FILE = "covertcomm_payload.json"
 STORY_ROTATION_SECONDS = 30
+KEY_DIR = Path("keys")
+AUDIT_LOG = Path("hq_audit.log")
 
-# --- ANSI Color Codes ---
-class Colors:
-    RED = Fore.RED
-    GREEN = Fore.GREEN
-    YELLOW = Fore.YELLOW
-    BLUE = Fore.BLUE
-    CYAN = Fore.CYAN
-    WHITE = Fore.WHITE
-    RESET = Style.RESET_ALL
-
-# --- Helper Functions ---
+# ------------------------------
+# UI / Clock helpers
+# ------------------------------
 def clear_screen():
-    """Clears the terminal screen."""
     os.system('cls' if os.name == 'nt' else 'clear')
 
-def type_writer(text, delay=0.03):
-    """Prints text with a typewriter effect."""
-    for char in text:
-        sys.stdout.write(char)
-        sys.stdout.flush()
-        time.sleep(delay)
-    print()
+def get_clock_string():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-def progress_bar(duration, description):
-    """Displays a simple progress bar."""
-    sys.stdout.write(f"{Colors.CYAN}{description}: [")
-    for i in range(20):
-        sys.stdout.write("#")
-        sys.stdout.flush()
-        time.sleep(duration / 20)
-    sys.stdout.write("] 100%\n")
-
-def load_stories():
-    """Loads cover stories from the text file."""
+def header_with_clock(title="CovertComm - Secure Prototype (Demo)"):
+    """
+    Prints a header with the title left and current clock right,
+    using terminal width to align. Falls back to simple print if width unknown.
+    """
+    now = get_clock_string()
     try:
-        with open(STORY_FILE, 'r') as f:
-            stories = [line.strip() for line in f if line.strip()]
+        cols = shutil.get_terminal_size((80, 20)).columns
+        # Build the line: title + padding + [timestamp]
+        left = f"{Fore.GREEN}{title}{Style.RESET_ALL}"
+        right = f"{Fore.WHITE}[{now}]{Style.RESET_ALL}"
+        # compute padding; ensure at least 1 space
+        left_plain = strip_ansi(left)
+        right_plain = strip_ansi(right)
+        padding = max(1, cols - len(left_plain) - len(right_plain))
+        line = left + (" " * padding) + right
+        print(line)
+    except Exception:
+        # fallback
+        print(f"{Fore.GREEN}{title}{Style.RESET_ALL}    {Fore.WHITE}[{now}]{Style.RESET_ALL}")
+    print()  # blank line after header
+
+def strip_ansi(s: str) -> str:
+    """Remove ANSI escape sequences for length calculation (simple)."""
+    import re
+    ansi_re = re.compile(r'\x1b\\[[0-9;]*[mK]')
+    return ansi_re.sub('', s)
+
+def color_print(text, color=Fore.WHITE, delay=0.0):
+    if delay <= 0:
+        print(color + text + Style.RESET_ALL)
+    else:
+        for ch in text:
+            sys.stdout.write(color + ch + Style.RESET_ALL)
+            sys.stdout.flush()
+            time.sleep(delay)
+        print()
+
+def pretty_progress(total_seconds, stage_desc="Processing", steps=40, fill_color=Fore.GREEN):
+    spinner = ['|', '/', '-', '\\']
+    start = time.time()
+    for i in range(steps + 1):
+        pct = int((i/steps) * 100)
+        spin = spinner[i % len(spinner)]
+        bar_len = 30
+        filled = int((i/steps) * bar_len)
+        bar = (fill_color + '█' * filled + Style.RESET_ALL) + (Fore.WHITE + '-' * (bar_len - filled) + Style.RESET_ALL)
+        elapsed = time.time() - start
+        remaining = max(0, int(total_seconds - elapsed))
+        sys.stdout.write(f"\r{Fore.CYAN}{stage_desc} {spin} |{bar}| {pct}%  ETA:{remaining}s{Style.RESET_ALL}")
+        sys.stdout.flush()
+        time.sleep(max(0.0, total_seconds/steps))
+    print()  # newline
+
+def staged_startup(total_seconds=4.5):
+    clear_screen()
+    header_with_clock("CovertComm Secure Terminal")
+    color_print("Initializing...", Fore.CYAN)
+    phases = [
+        ("Loading crypto modules", 0.6),
+        ("Checking local storage & keys", 0.9),
+        ("Verifying system clock", 0.6),
+        ("Loading disguise templates", 0.6),
+        ("Finalizing secure environment", 0.8)
+    ]
+    s = sum(p[1] for p in phases)
+    scale = total_seconds / s if s > 0 else 1.0
+    for (desc, d) in phases:
+        pretty_progress(d * scale, desc, steps=28)
+    color_print("Initialization complete.\n", Fore.GREEN)
+    time.sleep(0.25)
+
+# ------------------------------
+# Masked input (shows '*')
+# ------------------------------
+def masked_input(prompt="Enter code word: "):
+    sys.stdout.write(Fore.YELLOW + prompt + Fore.WHITE)
+    sys.stdout.flush()
+    buf = []
+    if IS_WIN:
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ('\r', '\n'):
+                print('')
+                break
+            if ch == '\x03':
+                raise KeyboardInterrupt
+            if ch == '\x08':  # backspace
+                if buf:
+                    buf.pop()
+                    sys.stdout.write('\b \b')
+                    sys.stdout.flush()
+                continue
+            buf.append(ch)
+            sys.stdout.write('*')
+            sys.stdout.flush()
+    else:
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        try:
+            tty.setraw(fd)
+            while True:
+                ch = sys.stdin.read(1)
+                if ch in ('\r', '\n'):
+                    print('')
+                    break
+                if ch == '\x03':
+                    raise KeyboardInterrupt
+                if ch == '\x7f':  # backspace
+                    if buf:
+                        buf.pop()
+                        sys.stdout.write('\b \b')
+                        sys.stdout.flush()
+                    continue
+                buf.append(ch)
+                sys.stdout.write('*')
+                sys.stdout.flush()
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    return ''.join(buf)
+
+# ------------------------------
+# Stories and rotation
+# ------------------------------
+def load_stories():
+    try:
+        with open(STORY_FILE, 'r', encoding='utf-8') as f:
+            stories = [ln.strip() for ln in f if ln.strip()]
         if not stories:
-            print(f"{Colors.RED}Error: '{STORY_FILE}' is empty. Please add cover stories.")
-            sys.exit(1)
+            return ["Daily brief: all systems nominal."]
         return stories
-    except FileNotFoundError:
-        print(f"{Colors.RED}Error: '{STORY_FILE}' not found. Make sure it's in the same directory.")
-        sys.exit(1)
+    except Exception:
+        return ["Daily brief: all systems nominal."]
 
-def get_current_story_and_index(stories):
-    """Gets the current story based on a time-based rotation."""
-    current_epoch = int(time.time())
-    index = (current_epoch // STORY_ROTATION_SECONDS) % len(stories)
-    return stories[index], index
+def current_story_and_timeleft(stories):
+    epoch = int(time.time())
+    idx = (epoch // STORY_ROTATION_SECONDS) % len(stories)
+    return stories[idx], STORY_ROTATION_SECONDS - (epoch % STORY_ROTATION_SECONDS)
 
-def get_time_left():
-    """Calculates time left until the next story rotation."""
-    current_epoch = int(time.time())
-    return STORY_ROTATION_SECONDS - (current_epoch % STORY_ROTATION_SECONDS)
+# ------------------------------
+# Payload helpers
+# ------------------------------
+def write_payload_structure(secret_text, chosen_story, mode="SIMULATED-FALLBACK"):
+    payload = {
+        "version": "demo-1.3",
+        "timestamp": datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat().replace("+00:00","Z"),
+        "payload_id": str(uuid.uuid4()),
+        "display_story": chosen_story,
+        "mode": mode,
+        "secret_clear": secret_text if mode.startswith("SIMULATED") else None
+    }
+    with open(PAYLOAD_FILE, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2)
+    try:
+        with open("hq_audit.log", "a", encoding="utf-8") as la:
+            la.write(f"{payload['timestamp']} SEND payload_id={payload['payload_id']} mode={mode}\n")
+    except Exception:
+        pass
+    return payload
 
-# --- Core Feature Functions ---
-def display_logo():
-    """Displays the welcome message."""
-    # The ASCII art logo has been removed as requested.
-    print(f"\n{Colors.GREEN}============================")
-    print(f"{Colors.GREEN}  Entered Secured Connection  ")
-    print(f"{Colors.GREEN}============================\n")
-    time.sleep(1.5)
+def read_payload():
+    if not os.path.exists(PAYLOAD_FILE):
+        return None
+    try:
+        with open(PAYLOAD_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
 
+# ------------------------------
+# New: local system token / ACK / handshake simulation
+# ------------------------------
+def generate_send_token():
+    tok = uuid.uuid4().hex[:12].upper()
+    return tok
+
+def send_token_to_local_system(token):
+    pretty_progress(0.8, f"Sending token {token} to local system", steps=22)
+    time.sleep(0.3)
+    color_print(f"\nLocal System: Received token {token}. Verifying...", Fore.BLUE)
+    pretty_progress(0.6, "Local system verification", steps=18)
+    color_print("Local System: ACK (token accepted).", Fore.GREEN)
+    return True
+
+def perform_handshake():
+    pretty_progress(0.9, "Initiating secure handshake", steps=26)
+    frames = ["SYN", "SYN-ACK", "ACK"]
+    for f in frames:
+        sys.stdout.write(Fore.YELLOW + f" {f} " + Style.RESET_ALL)
+        sys.stdout.flush()
+        time.sleep(0.35)
+    print()
+    pretty_progress(0.6, "Finalizing handshake", steps=18)
+    color_print("Handshake successful. Channel established.", Fore.GREEN)
+    return True
+
+# ------------------------------
+# Flows
+# ------------------------------
 def login_sequence():
-    """Handles the initial terminal login process."""
-    type_writer(f"{Colors.CYAN}Initializing secure terminal...", 0.05)
-    progress_bar(1.5, "Establishing quantum-entangled link")
-    
+    header_with_clock()
+    color_print("Starting secure login sequence...\n", Fore.CYAN)
     attempts = 0
     while attempts < MAX_ATTEMPTS:
         try:
-            password = input(f"{Colors.YELLOW}Enter code word: {Colors.WHITE}")
-            if password == CODE_WORD:
-                print(f"\n{Colors.GREEN}ACCESS GRANTED")
-                time.sleep(1)
-                return True
-            else:
-                attempts += 1
-                print(f"{Colors.RED}Incorrect code word. {MAX_ATTEMPTS - attempts} attempts remaining.")
+            pw = masked_input("Enter code word: ")
         except KeyboardInterrupt:
-            print(f"\n{Colors.RED}Operation aborted by user.")
+            print("\n" + Fore.RED + "Aborted by user." + Style.RESET_ALL)
             sys.exit(0)
-
-    print(f"\n{Colors.RED}==================")
-    print(f"{Colors.RED}   ACCESS DENIED  ")
-    print(f"{Colors.RED}==================")
+        pretty_progress(0.9, "Verifying credentials", steps=24)
+        if pw == CODE_WORD:
+            color_print("\nACCESS GRANTED\n", Fore.GREEN)
+            return True
+        else:
+            attempts += 1
+            color_print(f"Incorrect code word. {MAX_ATTEMPTS - attempts} attempts remaining.\n", Fore.RED)
+    color_print("ACCESS DENIED\n", Fore.RED)
     return False
 
-def send_message(stories):
-    """Simulates sending an encrypted message."""
+def send_message_flow(stories):
     clear_screen()
-    print(f"{Colors.CYAN}---[ Send Encrypted Message ]---\n")
-    try:
-        secret_message = input(f"{Colors.YELLOW}Enter your secret message > {Colors.WHITE}")
-        if not secret_message:
-            print(f"{Colors.RED}Message cannot be empty.")
-            time.sleep(2)
-            return
+    header_with_clock()
+    color_print("--- [ Send Encrypted Message ] ---\n", Fore.CYAN)
+    secret = input(Fore.YELLOW + "Enter your secret message > " + Fore.WHITE).strip()
+    if not secret:
+        color_print("Message cannot be empty. Returning to menu...", Fore.RED); time.sleep(1); return
 
-        progress_bar(2, "Encrypting message with AES-256")
-        
-        # Simulate encrypted blob
-        encrypted_blob = ''.join(random.choices('0123456789abcdef', k=128))
-        print(f"{Colors.BLUE}Simulated Cyphertext: {encrypted_blob[:64]}...")
+    token = generate_send_token()
+    color_print(f"\nGenerated send token: {Fore.WHITE}{token}", Fore.CYAN)
 
-        cover_story, _ = get_current_story_and_index(stories)
-        print(f"\n{Colors.CYAN}Using AI Cover Story: '{Colors.WHITE}{cover_story}{Colors.CYAN}'")
-
-        payload = {
-            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
-            "secret_message": secret_message,
-        }
-
-        with open(PAYLOAD_FILE, 'w') as f:
-            json.dump(payload, f, indent=4)
-        
-        print(f"\n{Colors.GREEN}Message payload embedded and ready for exfiltration.")
-        input(f"\n{Colors.YELLOW}Press Enter to return to the main menu...")
-
-    except KeyboardInterrupt:
-        print(f"\n{Colors.RED}Send operation cancelled.")
-        time.sleep(2)
-
-def receive_message(stories):
-    """Simulates receiving and decrypting a message."""
-    clear_screen()
-    print(f"{Colors.CYAN}---[ Receive & Decrypt Payload ]---\n")
-    
-    if not os.path.exists(PAYLOAD_FILE):
-        print(f"{Colors.RED}No payload file ('{PAYLOAD_FILE}') found. Nothing to decrypt.")
-        input(f"\n{Colors.YELLOW}Press Enter to return to the main menu...")
+    if not send_token_to_local_system(token):
+        color_print("Local system rejected token. Abort.", Fore.RED)
         return
-        
-    cover_story, _ = get_current_story_and_index(stories)
-    time_left = get_time_left()
-    print(f"{Colors.CYAN}Current Cover Story: '{Colors.WHITE}{cover_story}{Colors.CYAN}'")
-    print(f"{Colors.CYAN}Story changes in: {Colors.YELLOW}{time_left} seconds\n")
 
-    progress_bar(2, "Decrypting payload")
+    if not perform_handshake():
+        color_print("Handshake failed. Abort.", Fore.RED)
+        return
 
-    try:
-        with open(PAYLOAD_FILE, 'r') as f:
-            payload = json.load(f)
-        
-        timestamp = payload.get("timestamp", "N/A")
-        secret_message = payload.get("secret_message", "N/A")
+    chosen_story = random.choice(stories)
+    color_print(f"\nAssigning cover story from local DB: {Fore.WHITE}{chosen_story}", Fore.CYAN)
 
-        print(f"\n{Colors.GREEN}Decryption successful.")
-        print(f"{Colors.BLUE}Timestamp: {Colors.WHITE}{timestamp}")
-        print(f"{Colors.BLUE}Secret Message: {Colors.WHITE}{secret_message}")
+    pretty_progress(0.9, "Encrypting & packaging payload", steps=28)
+    mode = "SIMULATED-FALLBACK"
+    payload = write_payload_structure(secret, chosen_story, mode=mode)
 
-    except (json.JSONDecodeError, KeyError):
-        print(f"{Colors.RED}Payload file is corrupted or in an invalid format.")
+    color_print("\nPayload created and written to shared folder.", Fore.GREEN)
+    color_print(f"Payload ID: {Fore.WHITE}{payload['payload_id']}", Fore.CYAN)
+    color_print(f"Display story (visible to outsiders): {Fore.WHITE}{payload['display_story']}", Fore.CYAN)
+    input(Fore.YELLOW + "\nPress Enter to return to menu..." + Fore.WHITE)
 
-    input(f"\n{Colors.YELLOW}Press Enter to return to the main menu...")
-
-def sync_hq():
-    """Simulates syncing with headquarters."""
+def receive_message_flow(stories):
     clear_screen()
-    print(f"{Colors.CYAN}---[ Sync with HQ ]---\n")
-    print("Initiating handshake protocol...")
-    time.sleep(1)
-    
-    handshake_frames = ["[ <-> ]", "[<-->]", "[<--->]", "[ <--> ]"]
-    for _ in range(3):
-        for frame in handshake_frames:
-            sys.stdout.write(f"\r{Colors.YELLOW}Syncing... {frame}")
-            sys.stdout.flush()
-            time.sleep(0.2)
-            
-    print(f"\r{Colors.GREEN}Syncing... [COMPLETE]")
-    print(f"{Colors.GREEN}\nTemplates updated successfully.")
-    input(f"\n{Colors.YELLOW}Press Enter to return to the main menu...")
+    header_with_clock()
+    color_print("--- [ Receive & Decrypt Payload ] ---\n", Fore.CYAN)
+    data = read_payload()
+    if not data:
+        color_print("No payload found. Ensure sender has written the payload file.", Fore.RED)
+        input(Fore.YELLOW + "Press Enter to return to menu..." + Fore.WHITE)
+        return
+    story_local, timeleft = current_story_and_timeleft(stories)
+    color_print("Displayed disguise in file: " + Fore.WHITE + data.get("display_story", "<none>"), Fore.CYAN)
+    color_print("Local current disguise: " + Fore.WHITE + story_local + Fore.CYAN + f" (changes in ~{timeleft}s)\n", Fore.CYAN)
+    pretty_progress(1.1, "Verifying & Decrypting (simulated)", steps=34)
+    secret = data.get("secret_clear", "<no secret>")
+    color_print("\nDecryption successful (demo).", Fore.GREEN)
+    color_print("Secret message: " + Fore.WHITE + secret + "\n", Fore.BLUE)
+    input(Fore.YELLOW + "Press Enter to return to menu..." + Fore.WHITE)
 
-# --- Main Application Logic ---
+def sync_hq_flow():
+    clear_screen()
+    header_with_clock()
+    color_print("--- [ HQ Sync ] ---\n", Fore.CYAN)
+    pretty_progress(1.0, "Performing HQ handshake", steps=30)
+    color_print("\nHQ Sync completed. Templates refreshed (demo).\n", Fore.GREEN)
+    input(Fore.YELLOW + "Press Enter to return to menu..." + Fore.WHITE)
+
+# ------------------------------
+# Main
+# ------------------------------
 def main():
-    """Main function to run the terminal application."""
-    clear_screen()
-    display_logo()
+    staged_startup(total_seconds=4.5)
+    pretty_progress(1.2, "Loading UI modules", steps=24)
     if not login_sequence():
         sys.exit(1)
-
     stories = load_stories()
-
     while True:
         clear_screen()
-        print(f"{Colors.BLUE}CovertComm")
-        print(f"{Colors.BLUE}==========")
-        print(f"{Colors.CYAN}1) Send Encrypted Message")
-        print(f"{Colors.CYAN}2) Receive & Decrypt Payload")
-        print(f"{Colors.CYAN}3) Sync with HQ")
-        print(f"{Colors.CYAN}4) Exit")
-        print("==========")
-        
-        try:
-            choice = input(f"{Colors.YELLOW}Select an option > {Colors.WHITE}")
-            
-            if choice == '1':
-                send_message(stories)
-            elif choice == '2':
-                receive_message(stories)
-            elif choice == '3':
-                sync_hq()
-            elif choice == '4':
-                print(f"{Colors.RED}Disconnecting from secure channel...")
-                time.sleep(1)
-                break
-            else:
-                print(f"{Colors.RED}Invalid option. Please try again.")
-                time.sleep(1)
-        except KeyboardInterrupt:
-            print(f"\n{Colors.RED}Disconnecting from secure channel...")
-            time.sleep(1)
-            sys.exit(0)
+        header_with_clock("CovertComm - Secure Prototype (Demo)")
+        color_print("1) Send Encrypted Message", Fore.CYAN)
+        color_print("2) Receive & Decrypt Payload", Fore.CYAN)
+        color_print("3) Sync with HQ", Fore.CYAN)
+        color_print("4) Exit\n", Fore.CYAN)
+        choice = input(Fore.YELLOW + "Select option > " + Fore.WHITE).strip()
+        if choice == '1':
+            send_message_flow(stories)
+        elif choice == '2':
+            receive_message_flow(stories)
+        elif choice == '3':
+            sync_hq_flow()
+        elif choice == '4':
+            color_print("Disconnecting from secure channel...", Fore.RED)
+            time.sleep(0.8)
+            break
+        else:
+            color_print("Invalid option. Try again.", Fore.RED)
+            time.sleep(0.8)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n" + Fore.RED + "Interrupted. Exiting." + Style.RESET_ALL)
+        sys.exit(0)
